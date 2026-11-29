@@ -123,6 +123,7 @@ pub struct App {
     manually_hidden: bool,
     drag_has_moved: bool,
     last_frame_time: Instant,
+    last_render_time: Instant,
     dynamic_heartbeat_at: Instant,
     last_mon_size: (u32, u32),
     last_mon_pos: (i32, i32),
@@ -206,6 +207,7 @@ impl Default for App {
             manually_hidden: false,
             drag_has_moved: false,
             last_frame_time: Instant::now(),
+            last_render_time: Instant::now(),
             dynamic_heartbeat_at: Instant::now(),
             last_mon_size: (0, 0),
             last_mon_pos: (0, 0),
@@ -2118,8 +2120,11 @@ impl ApplicationHandler for App {
                     self.ensure_gpu_island();
                     self.ensure_host_backdrop();
                     if self.surface.is_some() {
-                        let dt =
-                            (self.last_frame_time.elapsed().as_secs_f32() * 60.0).clamp(0.1, 3.0);
+                        // 渲染端独立计时：dt 必须等于真实帧间隔（60FPS 基准），不做下限
+                        // 抬升——自激重绘与外部唤醒会让轮转远快于 600FPS，一旦抬高
+                        // 下限，每秒累计推进量将超过 60 帧，所有动画整体加速
+                        let dt = (self.last_render_time.elapsed().as_secs_f32() * 60.0).min(3.0);
+                        self.last_render_time = Instant::now();
                         let sigmas = if self.config.motion_blur {
                             calculate_blur_sigmas(
                                 self.spring_w.velocity,
@@ -2408,7 +2413,9 @@ impl ApplicationHandler for App {
         self.handle_tray_events(&window, event_loop);
         self.reload_config_if_changed(&window);
 
-        let dt = (self.last_frame_time.elapsed().as_secs_f32() * 60.0).clamp(0.1, 3.0);
+        // dt 与帧率解耦：轮转被重绘/唤醒加速时 elapsed 变小，dt 随之变小，
+        // 每秒累计推进量始终等于真实时间，动画速度不随轮转频率漂移
+        let dt = (self.last_frame_time.elapsed().as_secs_f32() * 60.0).min(3.0);
         self.last_frame_time = Instant::now();
 
         if !self.visible {
