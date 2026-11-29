@@ -133,7 +133,11 @@ pub fn draw_visualizer(params: DrawVisualizerParams<'_>) {
     let spacing = 2.0 * w_scale;
     let max_h = 28.0 * h_scale;
     VIZ_HEIGHTS.with(|h_cell| {
-        let mut heights = h_cell.borrow_mut()[slot.index()];
+        // 必须通过 RefMut 取可变引用：`borrow_mut()[slot.index()]` 会因
+        // [f32; 6] 的 Copy 语义取出局部拷贝，推进结果不写回槽位，
+        // 平滑状态每帧丢失，频谱条永远贴底
+        let mut slots = h_cell.borrow_mut();
+        let heights = &mut slots[slot.index()];
         for i in 0..bar_count {
             let target = if is_playing {
                 (spectrum[i] * max_h).max(3.0 * h_scale)
