@@ -655,7 +655,7 @@ mod tests {
             });
             let pixels = read_all(&surface.image_snapshot(), 64);
             assert!(
-                pixels.chunks_exact(4).any(|px| px[3] > 0),
+                pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
                 "频谱条未绘制任何像素"
             );
         }
