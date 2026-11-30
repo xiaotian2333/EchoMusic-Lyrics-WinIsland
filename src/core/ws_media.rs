@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -11,7 +11,7 @@ use crate::core::lyrics::MusicData;
 use crate::core::lyrics_ws::{
     LyricsWsEvent, LyricsWsHandle, PlayAction, normalize_volume_value, start_lyrics_ws_server,
 };
-use crate::core::media_info::MediaInfo;
+use crate::core::media_info::{MediaInfo, STATE_POLL_INTERVAL};
 
 #[derive(Debug, Clone)]
 enum PlaybackCommand {
@@ -140,7 +140,7 @@ async fn ws_media_loop(
     let mut state = MediaInfo::default();
     let _ = info_tx.send(state.clone());
 
-    let mut state_request_timer = tokio::time::interval(Duration::from_secs(2));
+    let mut state_request_timer = tokio::time::interval(STATE_POLL_INTERVAL);
     state_request_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -223,6 +223,7 @@ fn handle_ws_event(
             position_ms,
             duration_ms,
             is_playing,
+            is_advancing,
         } => {
             if position_ms > 0 || duration_ms > 0 {
                 state.position_ms = position_ms;
@@ -232,6 +233,7 @@ fn handle_ws_event(
                 state.duration_ms = duration_ms;
             }
             state.is_playing = is_playing;
+            state.is_advancing = is_advancing;
             let _ = info_tx.send(state.clone());
         }
         LyricsWsEvent::PlaybackAction {
@@ -241,11 +243,13 @@ fn handle_ws_event(
             match action {
                 PlayAction::Play => {
                     state.is_playing = true;
+                    state.is_advancing = true;
                     state.position_ms = position_ms;
                     state.last_update = Instant::now();
                 }
                 PlayAction::Pause => {
                     state.is_playing = false;
+                    state.is_advancing = false;
                     state.position_ms = position_ms;
                     state.last_update = Instant::now();
                 }

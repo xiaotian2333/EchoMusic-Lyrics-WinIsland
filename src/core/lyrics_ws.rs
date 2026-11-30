@@ -80,6 +80,8 @@ pub enum LyricsWsEvent {
         position_ms: u64,
         duration_ms: u64,
         is_playing: bool,
+        /// 进度是否真实推进：缺省按播放态推断，兼容未上报该字段的旧版插件
+        is_advancing: bool,
     },
     PlaybackAction {
         action: PlayAction,
@@ -582,10 +584,16 @@ async fn handle_plugin_command(
                 .get("is_playing")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            // 旧版插件不上报 is_advancing：按播放态推断，保持原有外推行为
+            let advancing = data
+                .get("is_advancing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(playing);
             let _ = event_tx.send(LyricsWsEvent::PlaybackState {
                 position_ms: pos,
                 duration_ms: dur,
                 is_playing: playing,
+                is_advancing: advancing,
             });
         }
         "set_favorite" => {
