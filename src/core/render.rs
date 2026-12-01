@@ -446,7 +446,7 @@ struct DrawCurrentLyricCharactersParams<'a> {
     blur_filter: Option<&'a skia_safe::ImageFilter>,
 }
 
-fn draw_current_lyric_characters(params: DrawCurrentLyricCharactersParams<'_>) {
+fn draw_current_lyric_characters(params: DrawCurrentLyricCharactersParams<'_>) -> f32 {
     let DrawCurrentLyricCharactersParams {
         canvas,
         chars,
@@ -542,6 +542,7 @@ fn draw_current_lyric_characters(params: DrawCurrentLyricCharactersParams<'_>) {
         });
         char_x += char_widths.get(i).copied().unwrap_or(0.0);
     }
+    total_w
 }
 
 /// CPU 光栅路径：把整帧绘制到软缓冲表面并呈现。
@@ -1312,23 +1313,44 @@ pub fn draw_island_canvas(
                     );
 
                     if let (Some(chars), Some(char_idx)) = (current_characters, current_char_idx) {
-                        draw_current_lyric_characters(DrawCurrentLyricCharactersParams {
-                            canvas,
-                            chars,
-                            char_idx,
-                            current_char_progress,
-                            text_x,
-                            text_y,
-                            text_centered,
-                            lyric_font_sz,
-                            fade_alpha,
-                            resolved_char_played,
-                            resolved_char_unplayed,
-                            char_lift_animation,
-                            advance_lift: true,
-                            dt,
-                            blur_filter: blur_filter.as_ref(),
-                        });
+                        let char_total_w =
+                            draw_current_lyric_characters(DrawCurrentLyricCharactersParams {
+                                canvas,
+                                chars,
+                                char_idx,
+                                current_char_progress,
+                                text_x,
+                                text_y,
+                                text_centered,
+                                lyric_font_sz,
+                                fade_alpha,
+                                resolved_char_played,
+                                resolved_char_unplayed,
+                                char_lift_animation,
+                                advance_lift: true,
+                                dt,
+                                blur_filter: blur_filter.as_ref(),
+                            });
+                        // 逐字唱完后的循环：尾部补一份接续副本，让下一轮从右侧平滑接入
+                        if lyric_scroll_loop && !text_centered {
+                            draw_current_lyric_characters(DrawCurrentLyricCharactersParams {
+                                canvas,
+                                chars,
+                                char_idx,
+                                current_char_progress,
+                                text_x: text_x + char_total_w + lyric_scroll_loop_gap,
+                                text_y,
+                                text_centered,
+                                lyric_font_sz,
+                                fade_alpha,
+                                resolved_char_played,
+                                resolved_char_unplayed,
+                                char_lift_animation,
+                                advance_lift: false,
+                                dt,
+                                blur_filter: blur_filter.as_ref(),
+                            });
+                        }
                     } else {
                         let mut text_paint = Paint::default();
                         text_paint.set_anti_alias(true);

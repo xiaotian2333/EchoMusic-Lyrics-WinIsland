@@ -24,6 +24,7 @@ use crate::core::config::{
 };
 use crate::core::lyrics::{
     LyricCharacter, LyricLine, current_character_index, current_lyric_index, filtered_lyric_text,
+    lyric_characters_finished,
 };
 use crate::core::lyrics_ws::normalize_volume_value;
 use crate::core::media_info::MediaInfo;
@@ -1852,8 +1853,16 @@ impl App {
                     if natural_w > max_w {
                         let fixed_w = max_w;
                         let available_text_w = (fixed_w - 59.0) * self.config.non_expanded_scale;
-                        let loop_scroll = self.config.lyrics_scroll_infinite_loop
-                            && lyric_character_data.is_none();
+                        // 逐字数据在末字唱完后仍会保留，循环滚动按“是否唱完”判断
+                        let loop_ready = match lyric_character_data {
+                            Some(data) => lyric_characters_finished(
+                                data.characters,
+                                data.char_idx,
+                                data.current_pos,
+                            ),
+                            None => true,
+                        };
+                        let loop_scroll = self.config.lyrics_scroll_infinite_loop && loop_ready;
                         let full_text_w = if let Some(w) = character_text_w {
                             w
                         } else if loop_scroll {
@@ -1865,7 +1874,7 @@ impl App {
                         let needs_scroll = overflow > 0.0;
                         self.lyric_scroll_active = needs_scroll;
                         if needs_scroll && self.lyric_transition >= 1.0 {
-                            if let Some(data) = lyric_character_data {
+                            if let Some(data) = lyric_character_data.filter(|_| !loop_scroll) {
                                 self.lyric_scroll_offset = self.mini_lyric_character_scroll_offset(
                                     data,
                                     available_text_w,
@@ -1875,6 +1884,8 @@ impl App {
                                     window.request_redraw();
                                 }
                             } else if !is_paused && loop_scroll {
+                                // 无逐字数据或逐字已唱完：从当前偏移继续循环，
+                                // 让下一轮开头从尾部接上而不是整句消失后重来
                                 let cycle_w = full_text_w + self.mini_lyric_loop_gap();
                                 if self.lyric_scroll_pause > 0.0 {
                                     self.lyric_scroll_pause -= dt / 60.0;
@@ -2229,9 +2240,15 @@ impl ApplicationHandler for App {
                                 }
                             })
                         });
-                        let lyric_line_has_characters = char_data.is_some();
                         let current_characters = char_data.as_ref().map(|(c, _)| *c);
                         let current_char_idx = char_data.map(|(_, i)| i);
+                        // 末字唱完后逐字数据仍存在，此时才允许切入循环滚动
+                        let lyric_characters_done = match char_data {
+                            Some((chars, idx)) => {
+                                lyric_characters_finished(chars, idx, lyric_current_pos)
+                            }
+                            None => true,
+                        };
                         // 记录本帧逐字状态：歌词切换时它会转存为旧行状态
                         self.rendered_lyric_chars = current_char_idx.and_then(|char_idx| {
                             Some(LyricCharsSnapshot {
@@ -2294,7 +2311,7 @@ impl ApplicationHandler for App {
                                 lyric_scroll_offset: self.lyric_scroll_offset,
                                 lyric_scroll_loop: self.config.lyrics_scroll
                                     && self.config.lyrics_scroll_infinite_loop
-                                    && !lyric_line_has_characters
+                                    && lyric_characters_done
                                     && self.lyric_scroll_active,
                                 lyric_scroll_loop_gap,
                                 current_characters,

@@ -37,6 +37,19 @@ pub fn current_character_index(characters: &[LyricCharacter], current_pos: u64) 
     characters.iter().rposition(|c| current_pos >= c.s)
 }
 
+/// 逐字行是否已经唱完：字下标到达末字且已到末字结束时间。
+/// 唱完后逐字数据仍然存在，循环滚动需要靠它而不是“无逐字数据”来判断。
+pub fn lyric_characters_finished(
+    characters: &[LyricCharacter],
+    char_idx: usize,
+    current_pos: u64,
+) -> bool {
+    let Some(last) = characters.last() else {
+        return false;
+    };
+    char_idx + 1 >= characters.len() && current_pos >= last.e
+}
+
 pub fn filtered_lyric_text<F>(
     lyrics: &[LyricLine],
     current_idx: usize,
@@ -379,5 +392,25 @@ mod tests {
     fn decode_cover_base64_rejects_oversized_input() {
         let input = "A".repeat(MAX_COVER_IMAGE_BYTES.div_ceil(3) * 4 + 8);
         assert!(decode_cover_base64(&input).is_err());
+    }
+
+    #[test]
+    fn lyric_characters_finished_requires_last_char_end() {
+        let characters = vec![
+            LyricCharacter {
+                s: 1000,
+                e: 1200,
+                t: "一".into(),
+            },
+            LyricCharacter {
+                s: 1200,
+                e: 1400,
+                t: "句".into(),
+            },
+        ];
+        assert!(!lyric_characters_finished(&characters, 0, 1300));
+        assert!(!lyric_characters_finished(&characters, 1, 1399));
+        assert!(lyric_characters_finished(&characters, 1, 1400));
+        assert!(!lyric_characters_finished(&[], 0, 1400));
     }
 }

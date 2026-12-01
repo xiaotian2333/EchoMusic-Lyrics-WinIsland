@@ -628,8 +628,7 @@ function musicContent(): string {
   const lyricsOn = config.show_lyrics;
   const charColorEnabled = lyricsOn && config.lyrics_char_highlight;
   const regexEnabled = lyricsOn && config.lyrics_filter_scope !== "off";
-  const infiniteLoopEnabled = lyricsOn && config.lyrics_scroll && !config.lyrics_char_highlight;
-  const infiniteLoopChecked = config.lyrics_char_highlight ? false : config.lyrics_scroll_infinite_loop;
+  const infiniteLoopEnabled = lyricsOn && config.lyrics_scroll;
   return [
     section(tr("section_lyrics"), [
       switchRow(tr("show_lyrics"), "show_lyrics"),
@@ -652,7 +651,6 @@ function musicContent(): string {
         tr("lyrics_scroll_infinite_loop"),
         "lyrics_scroll_infinite_loop",
         infiniteLoopEnabled,
-        infiniteLoopChecked,
       ),
       selectRow(
         tr("lyrics_filter_scope"),
