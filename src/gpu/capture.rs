@@ -55,7 +55,7 @@ use windows62::{
 };
 
 use super::CaptureBackend;
-use super::capture_dda::DdaSession;
+use super::capture_dda::{DdaBuffer, DdaSession};
 use super::capture_magnifier::{FrameSink, Magnifier, PixelFrame};
 use super::{BackdropCaptureFrame, BackdropCaptureRequest, BackdropShare, Rect};
 
@@ -114,8 +114,7 @@ pub(super) struct Shared {
 pub(super) enum FrameSource {
     Wgc(Direct3D11CaptureFrame),
     Dda {
-        texture: ID3D11Texture2D,
-        size: (u32, u32),
+        buffer: Arc<DdaBuffer>,
         /// 纹理左上角的桌面坐标：启动期全帧兜底时为输出原点，裁剪期为其 interest 盒原点
         origin: (i32, i32),
     },
@@ -127,7 +126,7 @@ impl FrameSource {
     pub(super) fn texture(&self) -> windows62::core::Result<ID3D11Texture2D> {
         match self {
             Self::Wgc(frame) => frame_texture(frame),
-            Self::Dda { texture, .. } => Ok(texture.clone()),
+            Self::Dda { buffer, .. } => Ok(buffer.texture.clone()),
             // 放大镜像素帧由 copy() 经 upload_pixels 上传，不走纹理接口
             Self::Magnifier(_) => Err(windows62::core::Error::empty()),
         }
@@ -137,9 +136,9 @@ impl FrameSource {
     pub(super) fn content_size(&self) -> windows62::core::Result<SizeInt32> {
         match self {
             Self::Wgc(frame) => frame.ContentSize(),
-            Self::Dda { size, .. } => Ok(SizeInt32 {
-                Width: size.0 as i32,
-                Height: size.1 as i32,
+            Self::Dda { buffer, .. } => Ok(SizeInt32 {
+                Width: buffer.size.0 as i32,
+                Height: buffer.size.1 as i32,
             }),
             Self::Magnifier(_) => Err(windows62::core::Error::empty()),
         }
@@ -234,12 +233,11 @@ impl Session {
         shared: &Arc<Shared>,
         rate_hz: u32,
         device: &ID3D11Device5,
-        context: &ID3D11DeviceContext4,
     ) -> Result<Self, String> {
         match backend {
             CaptureBackend::Wgc => Ok(Self::Wgc(WgcSession::start(monitor, shared, rate_hz)?)),
             CaptureBackend::Dda => Ok(Self::Dda(DdaSession::start(
-                hwnd_raw, monitor, shared, rate_hz, device, context,
+                hwnd_raw, monitor, shared, rate_hz, device,
             )?)),
         }
     }
@@ -414,6 +412,8 @@ impl BackdropCapture {
         {
             session.magnifier.set_source(source);
         }
+        // 先消费唤醒标记再取快照，期间到达的新帧会重新置位并补醒，不吞掉静态尾帧。
+        self.shared.pending.store(false, Ordering::Release);
         let (source, sequence) = {
             let latest = lock(&self.shared.latest);
             (latest.source.clone()?, latest.sequence)
@@ -430,7 +430,6 @@ impl BackdropCapture {
             bottom: request.interest.bottom - origin.1,
         };
         *lock(&self.shared.interest) = interest;
-        self.shared.pending.store(false, Ordering::Release);
         self.ensure_import(request.share)?;
         // DDA 内部纹理的坐标基准随帧携带（启动期全帧兜底为输出原点，裁剪期为其
         // interest 盒原点）；其余来源的源纹理从会话原点（输出左上角）起算
@@ -446,7 +445,33 @@ impl BackdropCapture {
         );
         let verified = intersection(self.verified.get(), interest);
         if self.copied.get() != Some(key) || verified != interest {
-            self.copy(&source, request, key)?;
+            let read_guard =
+                if let FrameSource::Dda { buffer, .. } = &source {
+                    match buffer.try_read() {
+                        Ok(Some(guard)) => Some(guard),
+                        Ok(None) => {
+                            // 生产者 GPU 尚未交付：不阻塞歌词帧，继续呈现同一代次的已完成背板。
+                            // 即使桌面不再变化，也要补一次重绘收割这张尾帧。
+                            self.shared.pending.store(true, Ordering::Release);
+                            crate::gpu::wake();
+                            return self.copied.get().filter(|copied| copied.0 == key.0).map(
+                                |_| BackdropCaptureFrame {
+                                    write_value: self.write_value.load(Ordering::Acquire),
+                                    serial: self.serial.get(),
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            self.warn_throttled(|| format!("DDA 共享帧读取失败: {error}"));
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+            let copied = self.copy(&source, request, key);
+            drop(read_guard);
+            copied?;
             self.verified.set(interest);
         } else {
             self.verified.set(verified);
@@ -696,7 +721,6 @@ impl BackdropCapture {
             &self.shared,
             rate_hz,
             &self.device,
-            &self.context,
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -1050,7 +1074,9 @@ fn frame_texture(frame: &Direct3D11CaptureFrame) -> windows62::core::Result<ID3D
     unsafe { access.GetInterface() }
 }
 
-fn create_device(adapter_luid: u64) -> Result<(ID3D11Device5, ID3D11DeviceContext4), String> {
+pub(super) fn create_device(
+    adapter_luid: u64,
+) -> Result<(ID3D11Device5, ID3D11DeviceContext4), String> {
     // SAFETY: DXGI 返回拥有的工厂与适配器，不保留调用方指针。
     let adapter: IDXGIAdapter = unsafe {
         CreateDXGIFactory1::<IDXGIFactory4>().and_then(|factory| {

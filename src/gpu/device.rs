@@ -94,6 +94,8 @@ impl D3DDevice {
         options.glyph_cache_texture_maximum_bytes = GPU_GLYPH_CACHE_LIMIT;
         options.allow_multiple_glyph_cache_textures = Enable::No;
         options.reduce_ops_task_splitting = Enable::No;
+        // 小字号同样需要连续位移，避免缩小岛屿后重新落入按像素量化的字形路径。
+        options.min_distance_field_font_size = 1.0;
         // SAFETY: backend 由本结构长期持有并晚于上下文释放，且两者只在渲染线程使用。
         let mut context = unsafe { DirectContext::new_d3d(&backend, Some(&options)) }
             .ok_or_else(|| "Skia D3D12 上下文创建失败".to_string())?;

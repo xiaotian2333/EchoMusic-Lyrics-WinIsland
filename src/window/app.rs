@@ -112,6 +112,7 @@ pub struct App {
     /// 上一行的逐字状态，过渡动画期间用于保留旧行的已唱/未唱配色
     old_lyric_chars: Option<LyricCharsSnapshot>,
     lyric_transition: f32,
+    lyric_transition_started_at: Option<Instant>,
     lyrics_filter_pattern_cache: String,
     lyrics_filter_regex_cache: Option<Regex>,
     idle_timer: Instant,
@@ -196,6 +197,7 @@ impl Default for App {
             rendered_lyric_chars: None,
             old_lyric_chars: None,
             lyric_transition: 1.0,
+            lyric_transition_started_at: None,
             lyrics_filter_pattern_cache: String::new(),
             lyrics_filter_regex_cache: None,
             idle_timer: Instant::now(),
@@ -290,6 +292,10 @@ struct MiniLyricCharacterData<'a> {
     characters: &'a [LyricCharacter],
     char_idx: usize,
     current_pos: u64,
+}
+
+fn lyric_transition_progress(elapsed: Duration) -> f32 {
+    (elapsed.as_secs_f32() * 3.0).min(1.0)
 }
 
 fn volume_wheel_step(elapsed: Option<Duration>) -> f32 {
@@ -1672,14 +1678,19 @@ impl App {
         }
     }
 
+    fn update_lyric_transition(&mut self) -> bool {
+        let Some(started_at) = self.lyric_transition_started_at else {
+            return false;
+        };
+        self.lyric_transition = lyric_transition_progress(started_at.elapsed());
+        if self.lyric_transition >= 1.0 {
+            self.lyric_transition_started_at = None;
+        }
+        true
+    }
+
     /// 当前歌词行与过渡进度的推进。
-    fn update_lyrics_state(
-        &mut self,
-        window: &Window,
-        media: &MediaInfo,
-        music_active: bool,
-        dt: f32,
-    ) {
+    fn update_lyrics_state(&mut self, window: &Window, media: &MediaInfo, music_active: bool) {
         let is_paused = music_active && !media.is_playing;
         let current_lyric_opt = if self.config.show_lyrics && !is_paused {
             if self.config.lyrics_filter_scope.filters_desktop() {
@@ -1712,6 +1723,7 @@ impl App {
                 self.current_lyric_text = lyric.clone();
                 self.current_lyric_line_idx = lyric_line_idx;
                 self.lyric_transition = 0.0;
+                self.lyric_transition_started_at = Some(Instant::now());
                 self.lyric_scroll_offset = 0.0;
                 self.lyric_scroll_pause = 0.0;
             }
@@ -1725,6 +1737,7 @@ impl App {
                 self.current_lyric_text = fallback;
                 self.current_lyric_line_idx = None;
                 self.lyric_transition = 0.0;
+                self.lyric_transition_started_at = Some(Instant::now());
                 self.lyric_scroll_offset = 0.0;
                 self.lyric_scroll_pause = 0.0;
             }
@@ -1734,15 +1747,12 @@ impl App {
             self.current_lyric_text = String::new();
             self.current_lyric_line_idx = None;
             self.lyric_transition = 0.0;
+            self.lyric_transition_started_at = Some(Instant::now());
             self.lyric_scroll_offset = 0.0;
             self.lyric_scroll_pause = 0.0;
         }
 
-        if self.lyric_transition < 1.0 {
-            self.lyric_transition += 0.05 * dt;
-            if self.lyric_transition > 1.0 {
-                self.lyric_transition = 1.0;
-            }
+        if self.update_lyric_transition() {
             window.request_redraw();
         }
     }
@@ -2268,6 +2278,7 @@ impl ApplicationHandler for App {
                         // 毛玻璃宿主背板：先同步背板形状与磨砂程度，再绘制只含暗色覆盖层的岛
                         let (backdrop_shape, backdrop_blur) = self.host_backdrop_frame(progress);
                         self.update_host_backdrop(backdrop_shape, backdrop_blur);
+                        self.update_lyric_transition();
 
                         // 旧行的逐字状态：过渡期间保持它的已唱/未唱配色
                         let old_lyric_chars = self.old_lyric_chars.as_ref().and_then(|snapshot| {
@@ -2416,6 +2427,9 @@ impl ApplicationHandler for App {
             Some(w) => w,
             None => return,
         };
+        if self.update_lyric_transition() {
+            window.request_redraw();
+        }
         // 置顶强制在动画期每帧执行，静止期降频，避免空闲时每帧 SetWindowPos
         let animating = self.is_animating();
         if animating
@@ -2573,7 +2587,7 @@ impl ApplicationHandler for App {
 
         self.frame_count += 1;
 
-        self.update_lyrics_state(&window, &media, music_active, dt);
+        self.update_lyrics_state(&window, &media, music_active);
 
         self.update_springs_and_redraws(&window, &media, music_active, dt);
 
@@ -2591,6 +2605,58 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyric_transition_starts_at_zero() {
+        assert_eq!(lyric_transition_progress(Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn lyric_transition_matches_across_refresh_rates() {
+        let high_refresh: Vec<_> = (0..=80)
+            .map(|frame| lyric_transition_progress(Duration::from_millis(frame * 5)))
+            .collect();
+        for frame in 0..=10 {
+            assert_eq!(
+                high_refresh[frame * 8],
+                lyric_transition_progress(Duration::from_millis(frame as u64 * 40))
+            );
+        }
+    }
+
+    #[test]
+    fn lyric_transition_catches_up_after_long_gap() {
+        assert!((lyric_transition_progress(Duration::from_millis(100)) - 0.3).abs() < 1e-6);
+        assert_eq!(lyric_transition_progress(Duration::from_millis(250)), 0.75);
+    }
+
+    #[test]
+    fn lyric_transition_finishes_in_one_third_second() {
+        assert!(lyric_transition_progress(Duration::from_millis(333)) < 1.0);
+        assert_eq!(
+            lyric_transition_progress(Duration::from_secs_f64(1.0 / 3.0)),
+            1.0
+        );
+        assert_eq!(lyric_transition_progress(Duration::from_secs(5)), 1.0);
+    }
+
+    #[test]
+    fn lyric_transition_reset_discards_previous_elapsed() {
+        let mut started_at = Instant::now();
+        let now = started_at + Duration::from_millis(250);
+        assert_eq!(
+            lyric_transition_progress(now.duration_since(started_at)),
+            0.75
+        );
+        started_at = now;
+        assert_eq!(
+            lyric_transition_progress(now.duration_since(started_at)),
+            0.0
+        );
+        let next_frame = now + Duration::from_millis(100);
+        let progress = lyric_transition_progress(next_frame.duration_since(started_at));
+        assert!((progress - 0.3).abs() < 1e-6);
+    }
 
     #[test]
     fn volume_wheel_step_uses_standard_profile() {
