@@ -338,7 +338,72 @@ impl GpuIsland {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackdropCaptureFrame, CaptureBackend, D3DDevice};
+    use super::{
+        BackdropCapture, BackdropCaptureFrame, BackdropCaptureRequest, CaptureBackend, D3DDevice,
+        Point, Rect,
+    };
+
+    #[test]
+    #[ignore = "需要本机 D3D12 与桌面复制会话"]
+    fn gpu_dda_capture_smoke() {
+        let mut device = D3DDevice::new().expect("D3D12 设备创建失败");
+        let mut backdrop = device
+            .create_backdrop(128, 64, 1, CaptureBackend::Dda)
+            .expect("共享背板创建失败");
+        let capture = BackdropCapture::new(0, device.adapter_luid(), CaptureBackend::Dda, false)
+            .expect("DDA 捕获会话创建失败");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let frame = loop {
+            let frame = capture.update(BackdropCaptureRequest {
+                share: backdrop.share(),
+                origin: Point { x: 0, y: 0 },
+                interest: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 128,
+                    bottom: 64,
+                },
+                read_value: backdrop.read_value(),
+                max_rate_hz: 60,
+            });
+            if let Some(frame) = frame {
+                break frame;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DDA 共享帧未在期限内交付"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let queue = device.queue().clone();
+        backdrop
+            .set_frame(&queue, Some(frame), 8.0)
+            .expect("背板帧设置失败");
+        let (_, blurred) = backdrop
+            .images(&mut device.context)
+            .expect("DDA 背板图像缺失");
+        let mut surface = skia_safe::gpu::surfaces::render_target(
+            &mut device.context,
+            skia_safe::gpu::Budgeted::Yes,
+            &skia_safe::ImageInfo::new_n32_premul((128, 64), None),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("GPU 测试表面创建失败");
+        surface.canvas().draw_image(&blurred, (0.0, 0.0), None);
+        let mut pixels = vec![0u8; 128 * 64 * 4];
+        assert!(surface.read_pixels(
+            &skia_safe::ImageInfo::new_n32_premul((128, 64), None),
+            &mut pixels,
+            128 * 4,
+            (0, 0),
+        ));
+        backdrop.finish_frame(&queue).expect("读围栏提交失败");
+        device.synchronize().expect("GPU 同步失败");
+    }
 
     /// 冒烟测试：D3D12 设备、Skia D3D12 上下文、共享背板与 GPU frost 管线。
     /// 无 GPU 环境自动跳过；手动运行：cargo test gpu_device_smoke -- --ignored --nocapture

@@ -2,10 +2,13 @@
 //!
 //! 复制会话仅声明 B8G8R8A8_UNORM：SDR 桌面按原格式输出，HDR 桌面（FP16 scRGB）
 //! 由 DXGI 在系统端转换为 BGRA8，下游共享纹理管线无需感知格式差异。
-//! 轮询线程按脏区/移动区相关性过滤后，只把 interest 交叠盒（窗口所在区域）拷入
-//! 内部纹理；纯指针更新（无像素变化）不产生拷贝与唤醒。主线程 update() 沿用与
-//! WGC 后端相同的共享纹理握手把该区域拷进 D3D12 背板。interest 之外的桌面更新
-//! 不产生拷贝与唤醒，避免全桌面大拷贝在桌面刷新率下与主线程渲染争抢 GPU。
+//! 轮询线程使用同适配器上的独立 D3D11 设备与即时上下文，AcquireNextFrame
+//! 不再与渲染线程的拷贝/围栏提交争锁。按脏区/移动区相关性过滤后，仅把 interest
+//! 交叠盒（窗口所在区域）拷入三个 NT 共享纹理组成的有界池；纯指针更新与区域外
+//! 更新不产生拷贝或唤醒。发布后的 Arc 帧租约禁止覆写，跨设备 GPU 访问再由
+//! keyed mutex 保护：双方都只尝试 key=0、timeout=0，渲染线程忙时保留已呈现背板。
+//! 池满只由生产线程短睡重试，并持有 DDA 当前帧，避免丢失静态桌面的最后一次更新。
+//! 消费者在自己的设备上打开纹理视图，再沿用共享纹理管线拷进 D3D12 背板。
 //! 会话（重）启动时尽力重新应用 WCA_EXCLUDED_FROM_DDA；部分系统会静默忽略
 //! 该标志，此时捕获包含岛屿自身渲染内容，由液态玻璃的重度模糊掩盖，
 //! 不做任何后端替换。
@@ -15,18 +18,21 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows62::Graphics::SizeInt32;
-use windows62::Win32::Foundation::RECT;
+use windows62::Win32::Foundation::{CloseHandle, RECT, S_OK, WAIT_TIMEOUT};
 use windows62::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Device5,
-    ID3D11DeviceContext4, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device1,
+    ID3D11Device5, ID3D11DeviceContext4, ID3D11Texture2D,
 };
-use windows62::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows62::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows62::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter,
-    IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIDevice,
+    IDXGIKeyedMutex, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+    IDXGIResource, IDXGIResource1,
 };
 use windows62::Win32::Graphics::Gdi::HMONITOR;
-use windows62::core::Interface;
+use windows62::core::{Error, HRESULT, Interface, PCWSTR};
 
 use super::Rect;
 use super::capture::{FrameSource, Shared, intersects, lock};
@@ -39,6 +45,158 @@ const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 /// 复制会话重建退避的起始与上限。
 const REBUILD_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const REBUILD_BACKOFF_MAX: Duration = Duration::from_millis(2_000);
+/// 池满或 GPU 尚未释放槽时，仅生产线程按此粒度重试并响应停止。
+const BUFFER_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// 同一共享资源在两个独立设备上的视图；帧源的 Arc 同时充当池槽租约。
+pub(super) struct DdaBuffer {
+    /// 消费设备打开的纹理，只能在持有 try_read() 返回的 guard 时提交读取。
+    pub(super) texture: ID3D11Texture2D,
+    pub(super) size: (u32, u32),
+    producer_texture: ID3D11Texture2D,
+    producer_mutex: IDXGIKeyedMutex,
+    consumer_mutex: IDXGIKeyedMutex,
+}
+
+impl DdaBuffer {
+    fn new(
+        producer_device: &ID3D11Device5,
+        consumer_device: &ID3D11Device5,
+        size: (u32, u32),
+    ) -> windows62::core::Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+                .0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        // SAFETY: 描述符为单层 BGRA8 共享纹理，输出 Option 由本次调用初始化并拥有。
+        unsafe { producer_device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        let producer_texture = texture.ok_or_else(Error::empty)?;
+        let producer_mutex = producer_texture.cast::<IDXGIKeyedMutex>()?;
+        let resource = producer_texture.cast::<IDXGIResource1>()?;
+        let consumer_device = consumer_device.cast::<ID3D11Device1>()?;
+        // SAFETY: 共享资源存活；匿名 NT 句柄仅用于本进程跨设备导入，不传递安全描述符。
+        let handle = unsafe {
+            resource.CreateSharedHandle(
+                None,
+                (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0,
+                PCWSTR::null(),
+            )?
+        };
+        // SAFETY: 句柄仍开启且有读写权限；导入成功后消费者纹理持有独立资源引用。
+        let opened = unsafe { consumer_device.OpenSharedResource1::<ID3D11Texture2D>(handle) };
+        // SAFETY: NT 句柄由上面的 CreateSharedHandle 独占创建；无论导入成功与否都关闭一次。
+        let _ = unsafe { CloseHandle(handle) };
+        let texture = opened?;
+        let consumer_mutex = texture.cast::<IDXGIKeyedMutex>()?;
+        Ok(Self {
+            texture,
+            size,
+            producer_texture,
+            producer_mutex,
+            consumer_mutex,
+        })
+    }
+
+    /// 不等待生产者 GPU；调用方须保留帧 Arc，并在提交读取及 Flush 后释放 guard。
+    pub(super) fn try_read(&self) -> windows62::core::Result<Option<DdaReadGuard>> {
+        Ok(KeyedMutexGuard::try_acquire(&self.consumer_mutex)?
+            .map(|lease| DdaReadGuard { _lease: lease }))
+    }
+}
+
+/// 消费者读租约；内部持有消费者 mutex 的克隆，Drop 以 key=0 交还访问权。
+#[must_use = "读取共享纹理期间必须持有此 guard"]
+pub(super) struct DdaReadGuard {
+    _lease: KeyedMutexGuard,
+}
+
+/// 两端共用的互斥租约；显式释放用于生产端检查错误，提前返回仍由 Drop 兜底。
+struct KeyedMutexGuard {
+    mutex: Option<IDXGIKeyedMutex>,
+}
+
+impl KeyedMutexGuard {
+    fn try_acquire(mutex: &IDXGIKeyedMutex) -> windows62::core::Result<Option<Self>> {
+        // SAFETY: mutex 为存活的 COM 接口；直接调用同签名 vtable 保留原始 HRESULT。
+        // 生成的 AcquireSync 包装把正数 WAIT_TIMEOUT/WAIT_ABANDONED 也当成 Ok，不能使用。
+        let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, 0) };
+        Ok(keyed_mutex_acquired(status)?.then(|| Self {
+            mutex: Some(mutex.clone()),
+        }))
+    }
+
+    fn release(mut self) -> windows62::core::Result<()> {
+        let Some(mutex) = self.mutex.take() else {
+            return Ok(());
+        };
+        // SAFETY: 仅 S_OK 才建立租约；取走接口确保显式释放与 Drop 不会重复 ReleaseSync。
+        unsafe { mutex.ReleaseSync(0) }
+    }
+}
+
+impl Drop for KeyedMutexGuard {
+    fn drop(&mut self) {
+        if let Some(mutex) = self.mutex.take() {
+            // SAFETY: 租约尚未释放，mutex 克隆保证 COM 接口存活；两端均以 key=0 交还。
+            if let Err(error) = unsafe { mutex.ReleaseSync(0) } {
+                log::warn!("DDA 共享纹理互斥租约释放失败: {error}");
+            }
+        }
+    }
+}
+
+/// 仅 S_OK 表示获得所有权；WAIT_ABANDONED 与其它非零结果必须显式进入错误分支。
+fn keyed_mutex_acquired(status: HRESULT) -> windows62::core::Result<bool> {
+    if status == S_OK {
+        Ok(true)
+    } else if status.0 == WAIT_TIMEOUT.0 as i32 {
+        Ok(false)
+    } else {
+        Err(Error::from_hresult(status))
+    }
+}
+
+fn create_buffer_pool(
+    producer_device: &ID3D11Device5,
+    consumer_device: &ID3D11Device5,
+    size: (u32, u32),
+) -> windows62::core::Result<[Arc<DdaBuffer>; 3]> {
+    let create = || DdaBuffer::new(producer_device, consumer_device, size).map(Arc::new);
+    Ok([create()?, create()?, create()?])
+}
+
+/// 池不创建 Weak，且仅由 worker 修改；计数为 1 后外部已无法再克隆该槽的帧租约。
+fn slot_is_unleased<T>(slot: &Arc<T>) -> bool {
+    Arc::strong_count(slot) == 1
+}
+
+fn try_write_buffer(
+    pool: &[Arc<DdaBuffer>; 3],
+) -> windows62::core::Result<Option<(Arc<DdaBuffer>, KeyedMutexGuard)>> {
+    for buffer in pool {
+        if !slot_is_unleased(buffer) {
+            continue;
+        }
+        // CPU 租约已结束不代表 GPU 已读完；零超时再确认跨设备访问权。
+        if let Some(guard) = KeyedMutexGuard::try_acquire(&buffer.producer_mutex)? {
+            return Ok(Some((Arc::clone(buffer), guard)));
+        }
+    }
+    Ok(None)
+}
 
 /// DDA 捕获会话：输出定位一次，复制会话由轮询线程在失效时自行重建。
 pub(super) struct DdaSession {
@@ -57,7 +215,6 @@ impl DdaSession {
         shared: &Arc<Shared>,
         rate_hz: u32,
         device: &ID3D11Device5,
-        context: &ID3D11DeviceContext4,
     ) -> Result<Self, String> {
         // 会话（重）启动时重新应用排除标志：应用层只在样式切换时设置一次，DWM
         // 可能因窗口属性变动丢失；尽力而为，设置结果不影响会话启动
@@ -70,8 +227,14 @@ impl DdaSession {
         // SAFETY: 设备存活，返回其所属适配器。
         let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }
             .map_err(|error| format!("捕获适配器获取失败: {error}"))?;
+        // SAFETY: 仅读取消费设备所属适配器的 LUID，生产设备必须在同一适配器上创建。
+        let adapter_desc = unsafe { adapter.GetDesc() }
+            .map_err(|error| format!("捕获适配器描述获取失败: {error}"))?;
+        let luid = u64::from(adapter_desc.AdapterLuid.LowPart)
+            | (u64::from(adapter_desc.AdapterLuid.HighPart as u32) << 32);
+        let (producer_device, producer_context) = super::capture::create_device(luid)?;
         let output = find_output(&adapter, monitor)?;
-        let duplication = create_duplication(&output, device)?;
+        let duplication = create_duplication(&output, &producer_device)?;
         let origin = {
             // SAFETY: output 由适配器枚举拥有，desc 为输出结构。
             let desc = unsafe { output.GetDesc() }
@@ -92,11 +255,13 @@ impl DdaSession {
             hwnd_raw,
             origin,
             shared: shared.clone(),
-            device: device.clone(),
-            context: context.clone(),
+            adapter_luid: luid,
+            producer_device,
+            producer_context,
+            consumer_device: device.clone(),
             output,
             duplication: Some(duplication),
-            internal: None,
+            buffers: None,
             rate_hz: Arc::clone(&rate_hz),
             stop: Arc::clone(&stop),
             backoff: REBUILD_BACKOFF_MIN,
@@ -142,18 +307,20 @@ impl Drop for DdaSession {
     }
 }
 
-/// 轮询线程状态：拥有复制会话与内部最新帧纹理。
+/// 轮询线程独占生产设备/即时上下文；消费者设备仅用于打开共享资源，不访问其上下文。
 struct Worker {
     hwnd_raw: isize,
-    /// 输出左上角的桌面坐标，全帧兜底拷贝时作为内部纹理原点发布。
+    /// 输出左上角的桌面坐标，全帧兜底拷贝时作为共享纹理原点发布。
     origin: (i32, i32),
     shared: Arc<Shared>,
-    device: ID3D11Device5,
-    context: ID3D11DeviceContext4,
+    adapter_luid: u64,
+    producer_device: ID3D11Device5,
+    producer_context: ID3D11DeviceContext4,
+    consumer_device: ID3D11Device5,
     output: IDXGIOutput,
     duplication: Option<IDXGIOutputDuplication>,
-    /// (纹理, 宽, 高, 纹理左上角桌面坐标)
-    internal: Option<(ID3D11Texture2D, u32, u32, (i32, i32))>,
+    /// 当前尺寸的固定三槽池；latest 或消费端持有 Arc 的槽绝不覆写。
+    buffers: Option<[Arc<DdaBuffer>; 3]>,
     rate_hz: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     backoff: Duration,
@@ -256,7 +423,10 @@ impl Worker {
         if !super::set_excluded_from_dda(self.hwnd_raw, true) {
             log::warn!("WCA_EXCLUDED_FROM_DDA 重新应用失败，DDA 捕获将包含岛屿自身");
         }
-        match create_duplication(&self.output, &self.device) {
+        let duplication = self
+            .ensure_producer_device()
+            .and_then(|()| create_duplication(&self.output, &self.producer_device));
+        match duplication {
             Ok(duplication) => {
                 self.duplication = Some(duplication);
                 self.backoff = REBUILD_BACKOFF_MIN;
@@ -269,7 +439,20 @@ impl Worker {
         }
     }
 
-    /// 把新桌面帧中 interest 交叠盒拷入内部纹理；必要时按盒尺寸重建并更新共享帧源。
+    fn ensure_producer_device(&mut self) -> Result<(), String> {
+        // SAFETY: 仅读取 worker 独占生产设备的移除状态。
+        if let Err(error) = unsafe { self.producer_device.GetDeviceRemovedReason() } {
+            // 独立设备的故障不会被渲染设备健康检查发现，不能永久用失效设备重试复制会话。
+            log::warn!("DDA 生产设备已失效，重建设备与纹理池: {error}");
+            let (device, context) = super::capture::create_device(self.adapter_luid)?;
+            self.buffers = None;
+            self.producer_device = device;
+            self.producer_context = context;
+        }
+        Ok(())
+    }
+
+    /// 把新桌面帧的 interest 交叠盒拷入空闲池槽，完成提交与互斥交接后才原子发布。
     ///
     /// interest 为空（渲染端尚未写入）时回退全帧拷贝，保持启动期行为。
     /// 只拷贝窗口所在区域把每帧 GPU 拷贝量从全桌面（4K 约 31.6MB）降到 interest
@@ -287,10 +470,6 @@ impl Worker {
             }
             return false;
         }
-        // 内部纹理只作为拷贝中转，剥离共享与渲染目标标志以降低创建失败面
-        desc.MiscFlags = 0;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-        desc.CPUAccessFlags = 0;
         // interest 盒裁剪到帧范围；完全落在帧外时本帧无事可做
         let interest_box = if interest.right > interest.left && interest.bottom > interest.top {
             let left = interest.left.clamp(0, desc.Width as i32);
@@ -315,7 +494,7 @@ impl Worker {
             Some(box_) => (box_.right - box_.left, box_.bottom - box_.top),
             None => (desc.Width, desc.Height),
         };
-        // 内部纹理左上角的桌面坐标：全帧兜底为输出原点，裁剪盒为其偏移后的原点
+        // 共享纹理左上角的桌面坐标：全帧兜底为输出原点，裁剪盒为其偏移后的原点
         let texture_origin = match &interest_box {
             Some(box_) => (
                 self.origin.0 + box_.left as i32,
@@ -323,80 +502,89 @@ impl Worker {
             ),
             None => self.origin,
         };
+        let size = (width, height);
         let size_matches = self
-            .internal
+            .buffers
             .as_ref()
-            .is_some_and(|(_, w, h, _)| *w == width && *h == height);
-        if size_matches {
-            // 尺寸不变但 interest 盒移动（窗口位移）时，仅更新发布帧的原点基准
-            if let Some((texture, _, _, stored_origin)) = self.internal.as_mut()
-                && *stored_origin != texture_origin
-            {
-                *stored_origin = texture_origin;
-                let texture = texture.clone();
-                let mut latest = lock(&self.shared.latest);
-                latest.source = Some(FrameSource::Dda {
-                    texture,
-                    size: (width, height),
-                    origin: texture_origin,
-                });
+            .is_some_and(|pool| pool[0].size == size);
+        if !size_matches {
+            match create_buffer_pool(&self.producer_device, &self.consumer_device, size) {
+                Ok(pool) => self.buffers = Some(pool),
+                Err(error) => {
+                    log::warn!("DDA 共享帧纹理池创建失败: {error}");
+                    return false;
+                }
             }
-        } else {
-            let mut texture_desc = desc;
-            texture_desc.Width = width;
-            texture_desc.Height = height;
-            let mut new_texture: Option<ID3D11Texture2D> = None;
-            // SAFETY: 描述符已初始化，输出 Option 由本次调用初始化并拥有。
-            if let Err(error) = unsafe {
-                self.device
-                    .CreateTexture2D(&texture_desc, None, Some(&mut new_texture))
-            } {
-                log::warn!("DDA 内部帧纹理创建失败: {error}");
-                return false;
-            }
-            let Some(new_texture) = new_texture else {
-                return false;
-            };
-            self.internal = Some((new_texture.clone(), width, height, texture_origin));
-            {
-                let mut latest = lock(&self.shared.latest);
-                latest.source = Some(FrameSource::Dda {
-                    texture: new_texture,
-                    size: (width, height),
-                    origin: texture_origin,
-                });
-            }
-            *lock(&self.shared.content) = SizeInt32 {
-                Width: width as i32,
-                Height: height as i32,
-            };
         }
-        let Some((internal, _, _, _)) = self.internal.as_ref() else {
-            return false;
+        let (buffer, guard) = loop {
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            // 重试期间仍补发先前帧的尾帧唤醒，不能因池满使消费者一直休眠。
+            self.fire_deferred_wake();
+            let Some(pool) = self.buffers.as_ref() else {
+                return false;
+            };
+            match try_write_buffer(pool) {
+                Ok(Some(lease)) => break lease,
+                Ok(None) => std::thread::sleep(BUFFER_RETRY_INTERVAL),
+                Err(error) => {
+                    log::warn!("DDA 共享纹理写租约获取失败，重建捕获: {error}");
+                    self.buffers = None;
+                    self.duplication = None;
+                    return false;
+                }
+            }
+            // 不返回 run()/ReleaseFrame：持有当前桌面帧直到拷贝成功或停止，
+            // 否则静态桌面的最后一帧可能永远不会由 AcquireNextFrame 再次交付。
         };
-        // SAFETY: 拷贝盒同时位于两个纹理内；设备上下文已启用多线程保护。
+        // SAFETY: 拷贝盒位于源纹理内且与目标尺寸一致；生产上下文由 worker 独占。
+        // 槽仅由池与本次写租约持有，且已取得生产端 keyed mutex，不会覆写任何已发布帧。
         unsafe {
             match &interest_box {
-                Some(box_) => {
-                    self.context
-                        .CopySubresourceRegion(internal, 0, 0, 0, 0, texture, 0, Some(box_))
-                }
-                None => self.context.CopyResource(internal, texture),
+                Some(box_) => self.producer_context.CopySubresourceRegion(
+                    &buffer.producer_texture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    texture,
+                    0,
+                    Some(box_),
+                ),
+                None => self
+                    .producer_context
+                    .CopyResource(&buffer.producer_texture, texture),
             }
+            // 先提交 GPU 写，再交还互斥访问权；消费者仍以零超时确认写入已经完成。
+            self.producer_context.Flush();
         }
-        // SAFETY: 仅提交已排队的拷贝命令，使其在 ReleaseFrame 前进入执行队列。
-        unsafe { self.context.Flush() };
+        if let Err(error) = guard.release() {
+            log::warn!("DDA 共享纹理写租约释放失败，重建捕获: {error}");
+            self.buffers = None;
+            self.duplication = None;
+            return false;
+        }
+        *lock(&self.shared.content) = SizeInt32 {
+            Width: width as i32,
+            Height: height as i32,
+        };
+        // 图像、原点、序号一起发布；尺寸变化时旧池仍由旧帧 Arc 保活，不修改旧帧。
+        let mut latest = lock(&self.shared.latest);
+        latest.source = Some(FrameSource::Dda {
+            buffer,
+            origin: texture_origin,
+        });
+        latest.sequence += 1;
+        latest.frame_at = Some(Instant::now());
         true
     }
 
-    /// 递增共享帧序号并按速率节流唤醒渲染线程。
+    /// 帧已在 copy_frame 中原子发布，此处只按速率节流唤醒渲染线程。
     ///
-    /// 数据无条件拷进内部纹理并递增序号，被节流的只有唤醒：窗内的唤醒推迟到
-    /// 窗口结束补发而不是丢弃，突发末帧不再滞留在内部纹理里——空闲态下最后一
-    /// 次内容变化也能到达渲染端。补发只影响唤醒时机，后续帧的拷贝与发布不受影响，
-    /// 唤醒节奏仍收敛在速率上限。
+    /// 被节流的只有唤醒：窗内的唤醒推迟到窗口结束补发而不是丢弃，突发末帧
+    /// 也能到达渲染端。补发不再递增序号，后续帧的拷贝与发布不受影响。
     fn publish_frame(&mut self) {
-        lock(&self.shared.latest).sequence += 1;
         let rate_hz = self.rate_hz.load(Ordering::Acquire).max(1);
         let min_interval = Duration::from_millis(1000 / u64::from(rate_hz));
         let now = Instant::now();
@@ -544,5 +732,51 @@ fn sleep_interruptible(total: Duration, stop: &AtomicBool) -> bool {
             return true;
         }
         std::thread::sleep(STOP_CHECK_INTERVAL.min(deadline - now));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows62::Win32::Foundation::{E_FAIL, S_FALSE, WAIT_ABANDONED};
+
+    #[test]
+    fn keyed_mutex_accepts_only_s_ok() {
+        assert!(keyed_mutex_acquired(S_OK).unwrap());
+        for status in [
+            S_FALSE,
+            HRESULT(WAIT_ABANDONED.0 as i32),
+            E_FAIL,
+            DXGI_ERROR_WAIT_TIMEOUT,
+        ] {
+            assert_eq!(keyed_mutex_acquired(status).unwrap_err().code(), status);
+        }
+    }
+
+    #[test]
+    fn keyed_mutex_timeout_does_not_grant_a_lease() {
+        let status = HRESULT(WAIT_TIMEOUT.0 as i32);
+        // 普通 HRESULT 成功判别会误认为超时已获得互斥锁。
+        assert!(status.is_ok());
+        assert!(!keyed_mutex_acquired(status).unwrap());
+    }
+
+    #[test]
+    fn pool_slot_requires_exclusive_arc_ownership() {
+        let pool = [Arc::new(0_u8), Arc::new(1_u8), Arc::new(2_u8)];
+        assert!(pool.iter().all(slot_is_unleased));
+        let mut latest = Arc::clone(&pool[0]);
+        let reading = Arc::clone(&latest);
+        assert!(!slot_is_unleased(&pool[0]));
+
+        // latest 已换到下一槽，旧帧只要还被消费就仍不能覆写。
+        latest = Arc::clone(&pool[1]);
+        assert!(!slot_is_unleased(&pool[0]));
+        assert!(!slot_is_unleased(&pool[1]));
+        assert!(slot_is_unleased(&pool[2]));
+        drop(reading);
+        assert!(slot_is_unleased(&pool[0]));
+        drop(latest);
+        assert!(pool.iter().all(slot_is_unleased));
     }
 }
