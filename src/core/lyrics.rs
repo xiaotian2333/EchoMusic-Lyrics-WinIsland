@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 const MAX_COVER_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -75,6 +75,13 @@ where
         .unwrap_or_else(|| title.to_string())
 }
 
+/// 歌曲高潮位置标记：开始与结束点均可选，未提供的一侧不标记。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClimaxMarker {
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct MusicMetadata {
     pub track_id: Option<String>,
@@ -84,12 +91,33 @@ pub struct MusicMetadata {
     pub cover: Option<Arc<Vec<u8>>>,
     pub is_favorite: bool,
     pub play_mode: String,
+    pub climax_marker: Option<ClimaxMarker>,
 }
 
 #[derive(Clone, Default, Debug)]
 pub struct MusicData {
     pub metadata: MusicMetadata,
     pub lyrics: Arc<Vec<LyricLine>>,
+}
+
+fn parse_marker_position(marker: &Map<String, Value>, key: &str) -> Option<u64> {
+    let value = marker.get(key)?.as_f64()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(value.round() as u64)
+}
+
+/// 结束点必须大于开始点，否则按单点标记处理（与宿主进度条的绘制规则一致）。
+fn parse_climax_marker(metadata: &Value) -> Option<ClimaxMarker> {
+    let marker = metadata.get("Marker")?.as_object()?;
+    let start_ms = parse_marker_position(marker, "position_start");
+    let end_ms = parse_marker_position(marker, "position_end")
+        .filter(|end_ms| start_ms.is_none_or(|start_ms| *end_ms > start_ms));
+    if start_ms.is_none() && end_ms.is_none() {
+        return None;
+    }
+    Some(ClimaxMarker { start_ms, end_ms })
 }
 
 pub fn parse_music_data_payload(payload: &Value) -> Option<MusicData> {
@@ -195,6 +223,7 @@ pub fn parse_music_data_payload(payload: &Value) -> Option<MusicData> {
             cover,
             is_favorite,
             play_mode,
+            climax_marker: parse_climax_marker(metadata),
         },
         lyrics: Arc::new(lyrics),
     })
@@ -366,6 +395,81 @@ mod tests {
         });
 
         assert!(parse_music_data_payload(&payload).is_none());
+    }
+
+    #[test]
+    fn parse_music_data_payload_reads_climax_marker() {
+        let payload = json!({
+            "Metadata": {
+                "title": "歌曲名",
+                "Marker": { "position_start": 3430, "position_end": 15620 }
+            },
+            "lyrics": []
+        });
+
+        let music_data = parse_music_data_payload(&payload).expect("应能解析 MusicData");
+        assert_eq!(
+            music_data.metadata.climax_marker,
+            Some(ClimaxMarker {
+                start_ms: Some(3430),
+                end_ms: Some(15620),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_music_data_payload_accepts_single_point_climax_marker() {
+        let cases = [
+            (json!({ "position_start": 60000 }), Some(60000), None),
+            (json!({ "position_end": 60000 }), None, Some(60000)),
+            // 结束点不大于开始点：视为未提供结束点
+            (
+                json!({ "position_start": 60000, "position_end": 60000 }),
+                Some(60000),
+                None,
+            ),
+            (
+                json!({ "position_start": 60000, "position_end": 30000 }),
+                Some(60000),
+                None,
+            ),
+            (json!({ "position_start": 3430.6 }), Some(3431), None),
+        ];
+
+        for (marker, start_ms, end_ms) in cases {
+            let payload =
+                json!({ "Metadata": { "title": "歌曲名", "Marker": marker }, "lyrics": [] });
+            let music_data = parse_music_data_payload(&payload).expect("应能解析 MusicData");
+            assert_eq!(
+                music_data.metadata.climax_marker,
+                Some(ClimaxMarker { start_ms, end_ms }),
+                "Marker = {marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_music_data_payload_treats_unusable_climax_marker_as_absent() {
+        let payload = json!({
+            "Metadata": { "title": "歌曲名" },
+            "lyrics": []
+        });
+        let music_data = parse_music_data_payload(&payload).expect("应能解析 MusicData");
+        assert_eq!(music_data.metadata.climax_marker, None);
+
+        for marker in [
+            json!({}),
+            json!(null),
+            json!([{ "position_start": 3430 }]),
+            json!({ "position_start": -1, "position_end": "15620" }),
+            json!("60000"),
+        ] {
+            let payload =
+                json!({ "Metadata": { "title": "歌曲名", "Marker": marker }, "lyrics": [] });
+            let music_data =
+                parse_music_data_payload(&payload).expect("非法 Marker 不应影响 MusicData");
+            assert_eq!(music_data.metadata.climax_marker, None, "Marker = {marker}");
+        }
     }
 
     #[test]

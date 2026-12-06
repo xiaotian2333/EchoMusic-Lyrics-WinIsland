@@ -265,6 +265,7 @@ fn handle_ws_event(
                     state.thumbnail = None;
                     state.thumbnail_hash = 0;
                     state.is_favorite = false;
+                    state.climax_marker = None;
                     state.position_ms = 0;
                     state.last_update = Instant::now();
                 }
@@ -374,6 +375,7 @@ fn apply_music_data(
         state.lyrics = Some(music_data.lyrics);
         state.is_favorite = metadata.is_favorite;
         state.play_mode = metadata.play_mode.clone();
+        state.climax_marker = metadata.climax_marker;
         if let Some(ref cover) = metadata.cover {
             state.thumbnail = Some(cover.clone());
             state.thumbnail_hash = hash_thumbnail_bytes(cover);
@@ -412,6 +414,7 @@ fn apply_music_data(
     state.track_id = metadata.track_id.clone();
     state.is_favorite = metadata.is_favorite;
     state.play_mode = metadata.play_mode.clone();
+    state.climax_marker = metadata.climax_marker;
 
     if let Some(ref cover) = metadata.cover
         && cover.len() > 4
@@ -437,6 +440,85 @@ fn apply_music_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::lyrics::{ClimaxMarker, MusicData, MusicMetadata};
+
+    fn climax_marker(start_ms: u64, end_ms: u64) -> Option<ClimaxMarker> {
+        Some(ClimaxMarker {
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+        })
+    }
+
+    fn music_data(marker: Option<ClimaxMarker>) -> MusicData {
+        MusicData {
+            metadata: MusicMetadata {
+                title: String::from("歌曲名"),
+                climax_marker: marker,
+                ..Default::default()
+            },
+            lyrics: Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn music_data_replaces_climax_marker_of_the_current_track() {
+        let (info_tx, info_rx) = watch::channel(MediaInfo::default());
+        let mut state = MediaInfo::default();
+
+        // 岛屿重启后的首包：状态为空时直接采用包内标记（插件重连时会随包携带）
+        apply_music_data(
+            &mut state,
+            &info_tx,
+            music_data(climax_marker(3_430, 15_620)),
+        );
+        assert_eq!(state.climax_marker, climax_marker(3_430, 15_620));
+        assert_eq!(info_rx.borrow().climax_marker, climax_marker(3_430, 15_620));
+
+        // 同曲目再次下发时以最新一次 MusicData 为准，不带标记即清除
+        apply_music_data(&mut state, &info_tx, music_data(None));
+        assert_eq!(state.climax_marker, None);
+        assert_eq!(info_rx.borrow().climax_marker, None);
+    }
+
+    #[test]
+    fn mismatched_music_data_keeps_climax_marker() {
+        let (info_tx, _info_rx) = watch::channel(MediaInfo::default());
+        let mut state = MediaInfo::default();
+        apply_music_data(
+            &mut state,
+            &info_tx,
+            music_data(climax_marker(3_430, 15_620)),
+        );
+
+        let mut other = music_data(climax_marker(1, 2));
+        other.metadata.title = String::from("另一首歌");
+        apply_music_data(&mut state, &info_tx, other);
+
+        assert_eq!(state.climax_marker, climax_marker(3_430, 15_620));
+    }
+
+    #[test]
+    fn skipping_to_another_track_clears_climax_marker() {
+        let (info_tx, _info_rx) = watch::channel(MediaInfo::default());
+        let mut state = MediaInfo::default();
+        apply_music_data(
+            &mut state,
+            &info_tx,
+            music_data(climax_marker(3_430, 15_620)),
+        );
+
+        handle_ws_event(
+            LyricsWsEvent::PlaybackAction {
+                action: PlayAction::Next,
+                position_ms: 0,
+            },
+            &mut state,
+            &info_tx,
+            &LyricsWsHandle::detached(),
+        );
+
+        assert_eq!(state.climax_marker, None);
+    }
 
     #[test]
     fn favorite_target_matches_same_track_id() {

@@ -159,6 +159,12 @@ impl LyricsWsHandle {
     pub fn broadcast_config_snapshot(&self) {
         let _ = self.command_tx.send(LyricsWsCommand::ConfigSnapshot);
     }
+
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        let (command_tx, _) = broadcast::channel(16);
+        Self { command_tx }
+    }
 }
 
 pub fn start_lyrics_ws_server(

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::core::lyrics::{LyricLine, current_lyric_index};
+use crate::core::lyrics::{ClimaxMarker, LyricLine, current_lyric_index};
 use crate::core::lyrics_ws::VOLUME_MAX_DEFAULT;
 
 /// 播放状态轮询周期：`ws_media_loop` 按此间隔请求 `get_playback_state`
@@ -39,6 +39,8 @@ pub struct MediaInfo {
     /// 音量上限：外部软件未上报时默认 100，协议绝对上限 300
     pub volume_max: f32,
     pub play_mode: String,
+    /// 当前曲目高潮起止点，随 `MusicData` 整包覆盖；切歌时清空
+    pub climax_marker: Option<ClimaxMarker>,
 }
 
 impl Default for MediaInfo {
@@ -60,6 +62,7 @@ impl Default for MediaInfo {
             volume: None,
             volume_max: VOLUME_MAX_DEFAULT,
             play_mode: String::from("list"),
+            climax_marker: None,
         }
     }
 }
