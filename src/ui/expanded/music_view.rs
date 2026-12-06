@@ -24,7 +24,8 @@ use super::spectrum::{
 
 const CONTROL_BUTTON_GAP: f32 = 75.0;
 const FAVORITE_BUTTON_SCALE: f32 = 1.12;
-const CLIMAX_DOT_OUTSET: f32 = 2.0;
+const CLIMAX_TICK_WIDTH: f32 = 3.0;
+const CLIMAX_TICK_OUTSET: f32 = 2.0;
 
 type PaletteCache = (HashMap<String, Vec<Color>>, VecDeque<String>);
 
@@ -337,8 +338,8 @@ pub fn get_progress_bar_rect(
     Some((bar_left, bar_right, bar_y - hit_h / 2.0, hit_h))
 }
 
-/// 高潮标记圆点在进度条上的水平中心；时长未知时无法定位，两端点都不返回
-fn climax_dot_centers(
+/// 高潮标记竖条在进度条上的水平中心；时长未知时无法定位，两端点都不返回
+fn climax_tick_centers(
     marker: ClimaxMarker,
     duration_ms: u64,
     bar_left: f32,
@@ -916,12 +917,19 @@ pub fn draw_music_page(params: DrawMusicPageParams<'_>) -> bool {
         );
         canvas.draw_rrect(fill_rrect, &fill_paint);
 
-        // 高潮标记圆点与已播放填充同色，需略大于进度条才能在已播放区分辨出来
+        // 高潮标记竖条与已播放填充同色，需略高于进度条才能在已播放区分辨出来
         if let Some(marker) = media.climax_marker {
-            let dot_radius = bar_radius + CLIMAX_DOT_OUTSET * scale;
-            let (start_x, end_x) = climax_dot_centers(marker, duration_ms, bar_left, bar_total_w);
+            let tick_w = CLIMAX_TICK_WIDTH * scale;
+            let tick_h = bar_h + CLIMAX_TICK_OUTSET * 2.0 * scale;
+            let (start_x, end_x) = climax_tick_centers(marker, duration_ms, bar_left, bar_total_w);
             for center_x in [start_x, end_x].into_iter().flatten() {
-                canvas.draw_circle((center_x, bar_center_y), dot_radius, &fill_paint);
+                let tick_rect = Rect::from_xywh(
+                    center_x - tick_w / 2.0,
+                    bar_center_y - tick_h / 2.0,
+                    tick_w,
+                    tick_h,
+                );
+                canvas.draw_round_rect(tick_rect, tick_w / 2.0, tick_w / 2.0, &fill_paint);
             }
         }
 
@@ -1180,39 +1188,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn climax_dot_centers_map_marker_onto_the_bar() {
+    fn climax_tick_centers_map_marker_onto_the_bar() {
         let marker = ClimaxMarker {
             start_ms: Some(30_000),
             end_ms: Some(120_000),
         };
 
         assert_eq!(
-            climax_dot_centers(marker, 240_000, 100.0, 200.0),
+            climax_tick_centers(marker, 240_000, 100.0, 200.0),
             (Some(125.0), Some(200.0))
         );
     }
 
     #[test]
-    fn climax_dot_centers_clamp_positions_beyond_the_track() {
+    fn climax_tick_centers_clamp_positions_beyond_the_track() {
         let marker = ClimaxMarker {
             start_ms: Some(0),
             end_ms: Some(999_999),
         };
 
         assert_eq!(
-            climax_dot_centers(marker, 240_000, 100.0, 200.0),
+            climax_tick_centers(marker, 240_000, 100.0, 200.0),
             (Some(100.0), Some(300.0))
         );
     }
 
     #[test]
-    fn climax_dot_centers_skip_missing_points_and_unknown_duration() {
+    fn climax_tick_centers_skip_missing_points_and_unknown_duration() {
         let end_only = ClimaxMarker {
             start_ms: None,
             end_ms: Some(60_000),
         };
         assert_eq!(
-            climax_dot_centers(end_only, 240_000, 100.0, 200.0),
+            climax_tick_centers(end_only, 240_000, 100.0, 200.0),
             (None, Some(150.0))
         );
 
@@ -1221,7 +1229,7 @@ mod tests {
             end_ms: None,
         };
         assert_eq!(
-            climax_dot_centers(start_only, 0, 100.0, 200.0),
+            climax_tick_centers(start_only, 0, 100.0, 200.0),
             (None, None)
         );
     }
