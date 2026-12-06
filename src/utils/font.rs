@@ -358,15 +358,17 @@ impl FontManager {
             });
             let (_, groups) = entry;
             let mut x = params.x;
-            let y = params.y.round();
             for (s, tf, embolden) in groups {
                 let mut font = Font::from_typeface(tf.clone(), params.size);
+                // 保留动画的亚像素位移；仅去掉取整仍会被 Skia 的字形/基线吸附吞掉。
+                font.set_subpixel(true);
+                font.set_baseline_snap(false);
                 if *embolden {
                     font.set_embolden(true);
                 }
                 params
                     .canvas
-                    .draw_str(&**s, (x.round(), y), &font, params.paint);
+                    .draw_str(&**s, (x, params.y), &font, params.paint);
                 let (w, _) = font.measure_str(&**s, None);
                 x += w;
             }
@@ -391,5 +393,88 @@ impl FontManager {
         WEIGHT_CLONE_CACHE.with(|cache| {
             cache.borrow_mut().clear();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skia_safe::{AlphaType, Color, ColorType, ImageInfo, Surface, gpu, surfaces};
+
+    fn assert_fractional_text_motion(surface: &mut Surface, size: f32, min_frames: usize) {
+        let info = ImageInfo::new((160, 64), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(Color::WHITE);
+        let mut render = |x, y| {
+            surface.canvas().clear(Color::TRANSPARENT);
+            FontManager::global().draw_text_cached(DrawTextCachedParams {
+                canvas: surface.canvas(),
+                text: "歌词 Ag",
+                x,
+                y,
+                size,
+                bold: false,
+                paint: &paint,
+            });
+            let mut pixels = vec![0u8; info.compute_byte_size(info.min_row_bytes())];
+            assert!(surface.read_pixels(&info, &mut pixels, info.min_row_bytes(), (0, 0)));
+            assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+            pixels
+        };
+        let baseline = render(8.0, 32.0);
+        assert!(baseline != render(8.25, 32.0), "横向亚像素位移被取整吞掉");
+        assert!(baseline != render(8.0, 31.75), "纵向亚像素位移被取整吞掉");
+        for horizontal in [false, true] {
+            let frames: std::collections::HashSet<Vec<u8>> = (0..=24)
+                .map(|frame| {
+                    let offset = frame as f32 / 8.0;
+                    if horizontal {
+                        render(8.0 + offset, 32.0)
+                    } else {
+                        render(8.0, 32.0 - offset)
+                    }
+                })
+                .collect();
+            eprintln!(
+                "3 像素文字动画：{} / 25 个不同画面，横向={horizontal}，字号={size}",
+                frames.len()
+            );
+            assert!(
+                frames.len() >= min_frames,
+                "3 像素文字动画只有 {} 个画面，横向={horizontal}，字号={size}",
+                frames.len()
+            );
+        }
+    }
+
+    #[test]
+    fn raster_text_preserves_fractional_motion() {
+        let mut surface = surfaces::raster_n32_premul((160, 64)).unwrap();
+        for size in [6.0, 12.0, 18.0, 33.0] {
+            assert_fractional_text_motion(&mut surface, size, 13);
+        }
+    }
+
+    #[test]
+    #[ignore = "需要硬件 D3D12 设备"]
+    fn gpu_text_preserves_fractional_motion() {
+        let mut device = crate::gpu::D3DDevice::new().expect("D3D12 设备创建失败");
+        let info = ImageInfo::new((160, 64), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut surface = gpu::surfaces::render_target(
+            &mut device.context,
+            gpu::Budgeted::Yes,
+            &info,
+            None,
+            gpu::SurfaceOrigin::TopLeft,
+            Some(&crate::gpu::RenderTarget::surface_props()),
+            None,
+            None,
+        )
+        .expect("GPU 文字测试表面创建失败");
+        for size in [6.0, 12.0, 18.0, 33.0] {
+            assert_fractional_text_motion(&mut surface, size, 25);
+        }
+        device.synchronize().expect("GPU 同步失败");
     }
 }

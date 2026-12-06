@@ -1,7 +1,7 @@
 //! DirectComposition 合成交换链渲染目标（移植自 WinIsland 的 d3d12/target.rs）。
 
 use skia_safe::{
-    ColorType, Surface,
+    ColorType, PixelGeometry, Surface, SurfaceProps, SurfacePropsFlags,
     gpu::{self, DirectContext, SurfaceOrigin, d3d::TextureResourceInfo},
 };
 use windows62::Win32::{
@@ -33,6 +33,14 @@ pub(crate) struct RenderTarget {
 }
 
 impl RenderTarget {
+    pub(crate) fn surface_props() -> SurfaceProps {
+        // 距离场文字在 GPU 上连续采样，避免逐字上浮被字形掩码量化为 1/4 像素台阶。
+        SurfaceProps::new(
+            SurfacePropsFlags::USE_DEVICE_INDEPENDENT_FONTS,
+            PixelGeometry::Unknown,
+        )
+    }
+
     /// 在窗口上创建合成交换链并挂载 DirectComposition 视觉树。
     pub(crate) fn new(
         device: &mut D3DDevice,
@@ -183,7 +191,7 @@ fn wrap_buffers(
                 SurfaceOrigin::TopLeft,
                 ColorType::RGBA8888,
                 None,
-                None,
+                Some(&RenderTarget::surface_props()),
             )
             .ok_or_else(|| format!("Skia D3D12 缓冲 {index} 包装失败"))
         })
