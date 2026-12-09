@@ -60,6 +60,8 @@ export interface AppConfig {
   lyrics_char_lift_animation: boolean
   lyrics_char_color_unplayed: string
   lyrics_char_color_played: string
+  lyrics_char_color_space: string
+  lyrics_char_hue_path: string
 }
 
 export interface AppInfo {

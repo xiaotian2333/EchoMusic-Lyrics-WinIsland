@@ -258,6 +258,10 @@ pub struct AppConfig {
     pub lyrics_char_color_unplayed: String,
     #[serde(default = "default_lyrics_char_color_played")]
     pub lyrics_char_color_played: String,
+    #[serde(default = "default_lyrics_char_color_space")]
+    pub lyrics_char_color_space: String,
+    #[serde(default = "default_lyrics_char_hue_path")]
+    pub lyrics_char_hue_path: String,
 }
 
 fn default_island_style() -> String {
@@ -442,6 +446,14 @@ fn default_lyrics_char_color_played() -> String {
     "auto".to_string()
 }
 
+fn default_lyrics_char_color_space() -> String {
+    "lch".to_string()
+}
+
+fn default_lyrics_char_hue_path() -> String {
+    "short".to_string()
+}
+
 pub fn is_valid_color(s: &str) -> bool {
     let s = s.trim();
     if s.eq_ignore_ascii_case("auto") {
@@ -559,6 +571,12 @@ impl AppConfig {
         if !is_valid_color(&self.lyrics_char_color_played) {
             self.lyrics_char_color_played = default.lyrics_char_color_played;
         }
+        if !matches!(self.lyrics_char_color_space.as_str(), "lch" | "hsv") {
+            self.lyrics_char_color_space = default.lyrics_char_color_space;
+        }
+        if !matches!(self.lyrics_char_hue_path.as_str(), "short" | "long") {
+            self.lyrics_char_hue_path = default.lyrics_char_hue_path;
+        }
         self
     }
 }
@@ -618,6 +636,72 @@ impl Default for AppConfig {
             lyrics_char_lift_animation: true,
             lyrics_char_color_unplayed: "auto".to_string(),
             lyrics_char_color_played: "auto".to_string(),
+            lyrics_char_color_space: default_lyrics_char_color_space(),
+            lyrics_char_hue_path: default_lyrics_char_hue_path(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppConfig;
+
+    #[test]
+    fn legacy_config_defaults_lyrics_char_color_options() {
+        let legacy_toml = r#"
+non_expanded_scale = 1.0
+expanded_scale = 1.0
+base_width = 120.0
+base_height = 27.0
+expanded_width = 360.0
+expanded_height = 200.0
+motion_blur = true
+"#;
+        let config: AppConfig = toml::from_str(legacy_toml).expect("旧配置应能在内存中反序列化");
+
+        assert_eq!(config.lyrics_char_color_space, "lch");
+        assert_eq!(config.lyrics_char_hue_path, "short");
+        assert_eq!(config, AppConfig::default());
+    }
+
+    #[test]
+    fn lyrics_char_color_options_round_trip_all_combinations() {
+        for color_space in ["lch", "hsv"] {
+            for hue_path in ["short", "long"] {
+                let config = AppConfig {
+                    lyrics_char_color_space: color_space.to_string(),
+                    lyrics_char_hue_path: hue_path.to_string(),
+                    ..AppConfig::default()
+                };
+                let serialized = toml::to_string(&config).expect("合法配置应能序列化为 TOML");
+                let restored: AppConfig =
+                    toml::from_str(&serialized).expect("合法配置应能从 TOML 还原");
+
+                assert_eq!(restored, config);
+                assert_eq!(restored.normalized(), config);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_lyrics_char_color_options_fall_back_to_defaults() {
+        for (color_space, hue_path, expected_space, expected_path) in [
+            ("", "", "lch", "short"),
+            ("rgb", "clockwise", "lch", "short"),
+            ("HSV", "LONG", "lch", "short"),
+            (" hsv ", " long ", "lch", "short"),
+            ("invalid", "long", "lch", "long"),
+            ("hsv", "invalid", "hsv", "short"),
+        ] {
+            let config = AppConfig {
+                lyrics_char_color_space: color_space.to_string(),
+                lyrics_char_hue_path: hue_path.to_string(),
+                ..AppConfig::default()
+            }
+            .normalized();
+
+            assert_eq!(config.lyrics_char_color_space, expected_space);
+            assert_eq!(config.lyrics_char_hue_path, expected_path);
         }
     }
 }

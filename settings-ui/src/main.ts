@@ -675,6 +675,24 @@ function musicContent(): string {
       switchRow(tr("lyrics_char_lift_animation"), "lyrics_char_lift_animation", charColorEnabled),
       colorRow(tr("lyrics_char_color_unplayed"), "lyrics_char_color_unplayed", charColorEnabled),
       colorRow(tr("lyrics_char_color_played"), "lyrics_char_color_played", charColorEnabled),
+      selectRow(
+        tr("lyrics_char_color_space"),
+        "lyrics_char_color_space",
+        [
+          { value: "lch", label: tr("lyrics_char_color_space_lch") },
+          { value: "hsv", label: tr("lyrics_char_color_space_hsv") },
+        ],
+        charColorEnabled,
+      ),
+      selectRow(
+        tr("lyrics_char_hue_path"),
+        "lyrics_char_hue_path",
+        [
+          { value: "short", label: tr("lyrics_char_hue_path_short") },
+          { value: "long", label: tr("lyrics_char_hue_path_long") },
+        ],
+        charColorEnabled,
+      ),
     ]),
   ].join("");
 }

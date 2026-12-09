@@ -7,7 +7,7 @@ use crate::core::lyrics::{current_character_index, current_lyric_index};
 use crate::core::media_info::MediaInfo;
 use crate::icons::arrows::draw_arrow_left;
 use crate::ui::expanded::music_view::draw_text_cached;
-use crate::utils::color::{color_with_alpha, lyric_boundary_gradient_shader};
+use crate::utils::color::{LyricGradientOptions, color_with_alpha, lyric_boundary_gradient_shader};
 use crate::utils::font::{DrawTextCachedParams, FontManager};
 
 thread_local! {
@@ -135,6 +135,7 @@ pub fn draw_widget_page(
     text_color: Color,
     char_color_unplayed: Color,
     char_color_played: Color,
+    char_gradient: LyricGradientOptions,
     char_highlight: bool,
     char_lift_animation: bool,
 ) -> bool {
@@ -387,6 +388,7 @@ pub fn draw_widget_page(
                     char_color_played,
                     char_color_unplayed,
                     char_alpha,
+                    char_gradient,
                 ) {
                     ch_paint.set_shader(shader);
                 } else {

@@ -41,7 +41,7 @@ use crate::ui::expanded::music_view::{
 };
 use crate::utils::backdrop::{clear_mica_cache, disable_mica};
 use crate::utils::blur::calculate_blur_sigmas;
-use crate::utils::color::parse_hex_color;
+use crate::utils::color::{LyricGradientOptions, parse_hex_color};
 use crate::utils::font::FontManager;
 use crate::utils::icon::get_app_icon;
 use crate::utils::liquid_glass::{clear_liquid_glass_cache, set_exclude_from_capture};
@@ -2330,6 +2330,10 @@ impl ApplicationHandler for App {
                                 current_char_progress,
                                 char_color_unplayed,
                                 char_color_played,
+                                char_gradient: LyricGradientOptions::from_settings(
+                                    &self.config.lyrics_char_color_space,
+                                    &self.config.lyrics_char_hue_path,
+                                ),
                                 char_highlight: self.config.lyrics_char_highlight,
                                 char_lift_animation: self.config.lyrics_char_lift_animation,
                             },

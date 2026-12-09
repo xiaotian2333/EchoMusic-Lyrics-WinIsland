@@ -31,8 +31,8 @@ use crate::utils::backdrop::{
     get_blurred_cover_background, get_dynamic_bg_color, get_last_valid_color, get_mica_background,
 };
 use crate::utils::color::{
-    PLAYED_FALLBACK_COLOR, color_with_alpha, liquid_unplayed_color, lyric_boundary_gradient_shader,
-    pick_played_color,
+    LyricGradientOptions, PLAYED_FALLBACK_COLOR, color_with_alpha, liquid_unplayed_color,
+    lyric_boundary_gradient_shader, pick_played_color,
 };
 use crate::utils::font::{DrawTextCachedParams, FontManager};
 use crate::utils::glass::get_glass_background;
@@ -277,6 +277,7 @@ pub struct LyricsParams<'a> {
     pub current_char_progress: Option<f32>,
     pub char_color_unplayed: Option<Color>,
     pub char_color_played: Option<Color>,
+    pub char_gradient: LyricGradientOptions,
     pub char_highlight: bool,
     pub char_lift_animation: bool,
 }
@@ -439,6 +440,7 @@ struct DrawCurrentLyricCharactersParams<'a> {
     fade_alpha: u8,
     resolved_char_played: Color,
     resolved_char_unplayed: Color,
+    char_gradient: LyricGradientOptions,
     char_lift_animation: bool,
     /// 是否推进全局逐字上浮进度；旧行只读取终态，不推进也不重置
     advance_lift: bool,
@@ -459,6 +461,7 @@ fn draw_current_lyric_characters(params: DrawCurrentLyricCharactersParams<'_>) -
         fade_alpha,
         resolved_char_played,
         resolved_char_unplayed,
+        char_gradient,
         char_lift_animation,
         advance_lift,
         dt,
@@ -511,6 +514,7 @@ fn draw_current_lyric_characters(params: DrawCurrentLyricCharactersParams<'_>) -
         resolved_char_played,
         resolved_char_unplayed,
         fade_alpha,
+        char_gradient,
     ) {
         ch_paint.set_shader(shader);
     } else {
@@ -637,6 +641,7 @@ pub fn draw_island_canvas(
         current_char_progress,
         char_color_unplayed,
         char_color_played,
+        char_gradient,
         char_highlight,
         char_lift_animation,
     } = lyrics;
@@ -1061,6 +1066,7 @@ pub fn draw_island_canvas(
             text_color,
             resolved_char_unplayed,
             resolved_char_played,
+            char_gradient,
             char_highlight,
             char_lift_animation,
         );
@@ -1264,6 +1270,7 @@ pub fn draw_island_canvas(
                                 fade_alpha: old_alpha,
                                 resolved_char_played,
                                 resolved_char_unplayed,
+                                char_gradient,
                                 char_lift_animation,
                                 advance_lift: false,
                                 dt,
@@ -1326,6 +1333,7 @@ pub fn draw_island_canvas(
                                 fade_alpha,
                                 resolved_char_played,
                                 resolved_char_unplayed,
+                                char_gradient,
                                 char_lift_animation,
                                 advance_lift: true,
                                 dt,
@@ -1345,6 +1353,7 @@ pub fn draw_island_canvas(
                                 fade_alpha,
                                 resolved_char_played,
                                 resolved_char_unplayed,
+                                char_gradient,
                                 char_lift_animation,
                                 advance_lift: false,
                                 dt,
@@ -1550,6 +1559,7 @@ mod tests {
                 fade_alpha: 255,
                 resolved_char_played: Color::BLUE,
                 resolved_char_unplayed: Color::WHITE,
+                char_gradient: Default::default(),
                 char_lift_animation: true,
                 advance_lift,
                 dt: 1.0,
