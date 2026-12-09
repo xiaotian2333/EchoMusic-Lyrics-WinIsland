@@ -267,6 +267,7 @@ h1 {
 }
 
 .row:last-child,
+.lyrics-preview:last-child,
 .font-preview:last-child {
   border-bottom: 0;
 }
@@ -425,6 +426,43 @@ input:focus-visible {
   gap: 8px;
   align-items: center;
   justify-content: flex-end;
+}
+
+.lyrics-preview {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lyrics-preview-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.lyrics-preview-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.lyrics-preview-canvas {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 82px;
+  border-radius: 8px;
+  background: #000;
+}
+
+.lyrics-preview-note {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .font-preview {

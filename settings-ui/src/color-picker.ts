@@ -167,6 +167,7 @@ export interface ColorPickerHooks {
   tr: (key: string) => string
   getValue: (field: string) => unknown
   onCommit: (field: string, value: string) => void
+  onPreview: (field: string, value: string | null) => void
 }
 
 export interface ColorPickerOptions {
@@ -488,7 +489,9 @@ function paintCell(cell: HTMLElement | null, value: string): void {
 }
 
 function updatePreview(): void {
-  paintCell(previewCurrentEl, draft.mode === "auto" ? "auto" : hsvToHex(draft.hsv))
+  const value = draft.mode === "auto" ? "auto" : hsvToHex(draft.hsv)
+  paintCell(previewCurrentEl, value)
+  if (draft.open) hooks?.onPreview(draft.field, value)
   if (hintEl && hooks) {
     hintEl.textContent = draft.mode === "auto" ? hooks.tr("color_picker_auto_hint") : hsvToHex(draft.hsv)
   }
@@ -652,6 +655,7 @@ export function closeColorPicker(): void {
     return
   }
   draft.open = false
+  hooks?.onPreview(draft.field, null)
   draft.drag = null
   draft.pointerId = null
   backdropEl?.classList.remove("open")

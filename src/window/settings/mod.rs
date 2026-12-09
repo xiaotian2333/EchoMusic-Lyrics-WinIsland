@@ -12,6 +12,9 @@ use windows::core::w;
 use crate::core::config::{APP_AUTHOR, APP_HOMEPAGE, APP_VERSION, AppConfig};
 use crate::core::i18n::{all_translations, current_lang, init_i18n, tr};
 use crate::core::persistence::{load_config, save_config, with_config_lock};
+use crate::utils::color::{
+    LyricGradientOptions, PLAYED_FALLBACK_COLOR, boundary_gradient_colors, parse_hex_color,
+};
 use crate::utils::font::{FontManager, can_load_font_file};
 
 pub(crate) const SETTINGS_TITLE: &str = "EchoMusic-Lyrics-WinIsland Settings";
@@ -40,6 +43,24 @@ struct SettingsState {
 #[tauri::command]
 fn get_settings_state() -> Result<SettingsState, String> {
     Ok(build_state(load_config()))
+}
+
+#[tauri::command]
+fn get_lyrics_preview_gradient(
+    played: String,
+    unplayed: String,
+    color_space: String,
+    hue_path: String,
+) -> Vec<String> {
+    boundary_gradient_colors(
+        parse_hex_color(&played).unwrap_or(PLAYED_FALLBACK_COLOR),
+        parse_hex_color(&unplayed).unwrap_or(skia_safe::Color::WHITE),
+        255,
+        LyricGradientOptions::from_settings(&color_space, &hue_path),
+    )
+    .iter()
+    .map(|color| format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b()))
+    .collect()
 }
 
 #[tauri::command]
@@ -140,6 +161,7 @@ pub fn run_settings(config: AppConfig) {
         })
         .invoke_handler(tauri::generate_handler![
             get_settings_state,
+            get_lyrics_preview_gradient,
             save_settings_config,
             reset_settings,
             select_font_file,
@@ -311,4 +333,61 @@ fn get_monitor_list() -> Vec<String> {
     }
 
     monitors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_lyrics_preview_gradient;
+    use crate::utils::color::{LyricGradientOptions, boundary_gradient_colors, parse_hex_color};
+
+    #[test]
+    fn lyrics_preview_matches_native_gradient_for_every_mode() {
+        for space in ["lch", "hsv"] {
+            for route in ["short", "long"] {
+                let colors = get_lyrics_preview_gradient(
+                    "#ff7800".into(),
+                    "#2878ff".into(),
+                    space.into(),
+                    route.into(),
+                );
+                let expected = boundary_gradient_colors(
+                    parse_hex_color("#ff7800").unwrap(),
+                    parse_hex_color("#2878ff").unwrap(),
+                    255,
+                    LyricGradientOptions::from_settings(space, route),
+                );
+                assert_eq!(colors.len(), expected.len());
+                assert_eq!(colors.first().unwrap(), "#ff7800");
+                assert_eq!(colors.last().unwrap(), "#2878ff");
+                for (actual, expected) in colors.iter().zip(expected) {
+                    assert_eq!(parse_hex_color(actual), Some(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_preview_auto_and_invalid_colors_use_sample_palette() {
+        for value in ["auto", "", "invalid", "你你", "#你你"] {
+            let colors = get_lyrics_preview_gradient(
+                value.into(),
+                value.into(),
+                "lch".into(),
+                "short".into(),
+            );
+            assert_eq!(colors.first().unwrap(), "#78beff");
+            assert_eq!(colors.last().unwrap(), "#ffffff");
+        }
+    }
+
+    #[test]
+    fn lyrics_preview_identical_colors_stay_constant() {
+        let colors = get_lyrics_preview_gradient(
+            "#123456".into(),
+            "#123456".into(),
+            "hsv".into(),
+            "long".into(),
+        );
+        assert!(colors.iter().all(|color| color == "#123456"));
+    }
 }

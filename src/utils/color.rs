@@ -310,7 +310,7 @@ pub fn parse_hex_color(hex: &str) -> Option<Color> {
         return None;
     }
     let hex = hex.strip_prefix('#').unwrap_or(hex);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -348,7 +348,7 @@ pub fn lyric_boundary_gradient_shader(
 }
 
 /// 均匀明度始终开启；缓存区分颜色空间和路线，透明度不参与颜色计算。
-fn boundary_gradient_colors(
+pub(crate) fn boundary_gradient_colors(
     played: Color,
     unplayed: Color,
     alpha: u8,

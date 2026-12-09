@@ -1,5 +1,6 @@
 import { initColorPicker, isAutoColor, normalizeHex, openColorPicker, repositionColorPicker } from "./color-picker";
 import type { AppConfig, ProcessDockRule, SettingsState } from "./types";
+import { LyricsPreview, PREVIEW_LYRIC } from "./lyrics-preview";
 
 /* 配置字段以 Rust 侧 AppConfig 为契约，这里同时允许按字段名动态访问（表单按字段名驱动）。 */
 type Config = AppConfig & Record<string, any>;
@@ -120,10 +121,24 @@ function updateAppIconUrls(): void {
   }
 }
 
+const lyricsPreview = new LyricsPreview(
+  (request) => invoke("get_lyrics_preview_gradient", request),
+  tr,
+);
+let previewColor: { field: string; value: string } | null = null;
+
+function updateLyricsPreview(): void {
+  lyricsPreview.update(previewColor ? { ...config, [previewColor.field]: previewColor.value } : config);
+}
+
 const colorPickerHooks = {
   tr: (key: string) => tr(key),
   getValue: (field: string) => config[field],
   onCommit: (field: string, value: unknown) => setField(field, value),
+  onPreview: (field: string, value: string | null) => {
+    previewColor = value === null ? null : { field, value };
+    updateLyricsPreview();
+  },
 };
 
 function applyState(nextState: SettingsState): void {
@@ -693,6 +708,17 @@ function musicContent(): string {
         ],
         charColorEnabled,
       ),
+      `<div class="lyrics-preview">
+        <div class="lyrics-preview-header">
+          <span>${h(tr("lyrics_preview_title"))}</span>
+          <div class="lyrics-preview-actions">
+            <button class="secondary-button" data-action="preview-playback" ${charColorEnabled ? "" : "disabled"}>${h(tr(lyricsPreview.paused ? "lyrics_preview_play" : "lyrics_preview_pause"))}</button>
+            <button class="secondary-button" data-action="preview-replay" ${charColorEnabled ? "" : "disabled"}>${h(tr("lyrics_preview_replay"))}</button>
+          </div>
+        </div>
+        <canvas class="lyrics-preview-canvas" role="img" aria-label="${h(PREVIEW_LYRIC)}">${h(PREVIEW_LYRIC)}</canvas>
+        <div class="lyrics-preview-note"></div>
+      </div>`,
     ]),
   ].join("");
 }
@@ -767,6 +793,7 @@ function render(): void {
       </main>
     </div>
   `;
+  updateLyricsPreview();
   requestAnimationFrame(() => {
     const el = document.querySelector(".content");
     if (el) {
@@ -827,6 +854,13 @@ function handleClick(event: MouseEvent): void {
       config.process_dock_rules.splice(index, 1);
       render();
       scheduleSave();
+    }
+  } else if (action === "preview-playback" || action === "preview-replay") {
+    if (action === "preview-replay") lyricsPreview.replay();
+    else lyricsPreview.togglePlayback();
+    const playbackButton = root.querySelector('[data-action="preview-playback"]');
+    if (playbackButton) {
+      playbackButton.textContent = tr(lyricsPreview.paused ? "lyrics_preview_play" : "lyrics_preview_pause");
     }
   } else if (action === "open-color-picker") {
     const field = button.dataset.colorField;
