@@ -11,8 +11,8 @@
       {
         "label": "settings",
         "title": "EchoMusic-Lyrics-WinIsland Settings",
-        "width": 666,
-        "height": 666,
+        "width": 960,
+        "height": 700,
         "minWidth": 666,
         "minHeight": 666,
         "resizable": true,
